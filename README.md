@@ -11,6 +11,8 @@ Doop: a small Mac admin toolkit.
   doop update-brew     update Homebrew packages from official sources (asks first)
   doop github          check your GitHub repos -> ~/doop-github-report.txt
   doop github fix      fix what can be fixed safely (asks first)
+  doop github setup    answer a few questions about what is private to you
+  doop github scrub    erase private words from your repos, history included (asks per repo)
   doop publish         save this script to your own GitHub repo (asks first)
   doop help            show this
 
@@ -20,7 +22,12 @@ secret masked.
 
 "doop github" needs gh (signed in) and git, plus gitleaks to search for
 passwords and API keys. It downloads temporary copies of your repos and deletes
-them afterwards. Nothing here ever changes your code or your Git history.
+them afterwards. Only "doop github scrub" changes your code or Git history. It also
+needs git-filter-repo, and reads what to erase from ~/.config/doop/private.txt.
+"doop github setup" writes that file for you, or edit it yourself:
+  email:me@example.com          swap for your private GitHub address
+  remove:resume.pdf             delete this file from all of history
+  Some Name==>placeholder       replace text (or regex:PATTERN==>placeholder)
 ```
 
 Needs macOS. The GitHub tools also need `gh`, `git` and `gitleaks`. It is not a virus scanner.

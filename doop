@@ -5,6 +5,8 @@
 #   doop update-brew     update Homebrew packages from official sources (asks first)
 #   doop github          check your GitHub repos -> ~/doop-github-report.txt
 #   doop github fix      fix what can be fixed safely (asks first)
+#   doop github setup    answer a few questions about what is private to you
+#   doop github scrub    erase private words from your repos, history included (asks per repo)
 #   doop publish         save this script to your own GitHub repo (asks first)
 #   doop help            show this
 #
@@ -14,7 +16,12 @@
 #
 # "doop github" needs gh (signed in) and git, plus gitleaks to search for
 # passwords and API keys. It downloads temporary copies of your repos and deletes
-# them afterwards. Nothing here ever changes your code or your Git history.
+# them afterwards. Only "doop github scrub" changes your code or Git history. It also
+# needs git-filter-repo, and reads what to erase from ~/.config/doop/private.txt.
+# "doop github setup" writes that file for you, or edit it yourself:
+#   email:me@example.com          swap for your private GitHub address
+#   remove:resume.pdf             delete this file from all of history
+#   Some Name==>placeholder       replace text (or regex:PATTERN==>placeholder)
 
 set -uo pipefail
 REPORT="$HOME/doop-mac-report.txt"
@@ -206,6 +213,127 @@ echo "Report: $GH_REPORT"
 open -R "$GH_REPORT" 2>/dev/null || true
 }
 
+# --- Erase private words from repos -------------------------------------------
+WORDS="$HOME/.config/doop/private.txt"
+
+ask() { printf '\n%s\n> ' "$1" >&2; IFS= read -r REPLY || REPLY=""; }
+each() { printf '%s\n' "$1" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' || true; }
+esc() { printf '%s' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g'; }
+
+github_setup() {
+  local tmp x e d n=0
+  echo "Doop will ask what should never appear on your GitHub. Separate several"
+  echo "answers with commas, or press Enter to skip. Nothing is uploaded: the answers"
+  echo "are saved only in $WORDS"
+  [ ! -s "$WORDS" ] || yes_to "You already have that file. Add to it?" || { echo "Nothing changed."; return 0; }
+  umask 077; mkdir -p "$(dirname "$WORDS")"; tmp=$(mktemp)
+  ask "Personal or work email addresses to hide?"
+  while IFS= read -r x; do [ -z "$x" ] || echo "email:$x"; done < <(each "$REPLY") >> "$tmp"
+  ask "Work domains to hide? (example: mycompany.com)"
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue; e=$(esc "$x"); n=$((n+1)); d="domain$n.example.com"
+    printf '%s\n' "regex:(?i)[a-z0-9._%+-]+@([a-z0-9-]+\\.)*$e==>user@example.com" "regex:(?i)([a-z0-9-]+\\.)*$e==>$d"
+  done < <(each "$REPLY") >> "$tmp"
+  ask "What do your work computer names start with? (example: ABC, for ABC-SERVER1)"
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue; e=$(esc "$x")
+    printf '%s\n' "regex:(?i)(?<![A-Za-z0-9+_])$e[-_][a-z0-9][a-z0-9_-]*==>YOUR_SERVER_NAME" \
+      "regex:(?<![A-Za-z0-9+_])$e[A-Z]*[0-9]+(?![A-Za-z0-9+])==>YOUR_SERVER_NAME" \
+      "regex:(?<![A-Za-z0-9+_])$e(?![A-Za-z0-9+_])==>YOUR_ORG"
+  done < <(each "$REPLY") >> "$tmp"
+  ask "Employer or client names to hide?"
+  while IFS= read -r x; do [ -z "$x" ] || echo "regex:(?i)\\b$(esc "$x")\\b==>the client"; done < <(each "$REPLY") >> "$tmp"
+  ask "Phone numbers to hide?"
+  while IFS= read -r x; do
+    d=$(printf '%s' "$x" | tr -cd '0-9')
+    if [ "${#d}" -ge 10 ]; then
+      d=$(printf '%s' "$d" | sed -E 's/^.*(.{3})(.{3})(.{4})$/\\(?\1\\)?[-. ]*\2[-. ]*\3/')
+      echo "regex:$d==>[phone removed]"
+    fi
+  done < <(each "$REPLY") >> "$tmp"
+  ask "Street address to hide? (just the number and street)"
+  [ -z "$REPLY" ] || echo "regex:(?i)$(esc "$REPLY")[^|<\"\\n]*==>[address removed]" >> "$tmp"
+  ask "Files to delete from all history? (example: resume.pdf)"
+  while IFS= read -r x; do [ -z "$x" ] || echo "remove:$x"; done < <(each "$REPLY") >> "$tmp"
+  if [ -s "$tmp" ]; then cat "$tmp" >> "$WORDS"; echo; echo "Saved to $WORDS. Next: doop github scrub"
+  else echo; echo "No answers, so nothing was saved."; fi
+  unlink "$tmp"
+}
+
+fingerprint() {  # everything a reader could see: file contents, names, authors, messages
+  git -C "$1" rev-list --objects --branches --tags | sed 's/^[0-9a-f]* //' | sort -u | grep -vE '^[0-9a-f]{40}$'
+  git -C "$1" rev-list --objects --branches --tags | cut -d' ' -f1 |
+    git -C "$1" cat-file --batch-check='%(objecttype) %(objectname)' | grep '^blob' | sort -u
+  git -C "$1" log --branches --tags --format='%an %ae %cn %ce %B' | sort -u
+}
+
+github_scrub() {  # [one repo name]
+  local only="$1" repo vis fork arch private_email w old new url base line n=0 left backup
+  command -v git-filter-repo >/dev/null || die "one more tool is needed. Run: brew install git-filter-repo"
+  [ -s "$WORDS" ] || die "$WORDS is missing. Run: doop github setup"
+  github_start
+  private_email=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')
+  case "$private_email" in *+*@users.noreply.github.com) ;; *) die "could not look up your private email." ;; esac
+  SCRUB=$(mktemp -d) || die "could not make a temporary folder."
+  trap 'rm -rf "${SCRUB:?}"' EXIT
+  export GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0
+  umask 077
+  backup="$HOME/doop-backups"; mkdir -p "$backup"
+  w="$SCRUB/words"; : > "$w"; : > "$SCRUB/mailmap"; : > "$SCRUB/paths"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ""|"#"*) ;;
+      email:*) echo "<$private_email> <${line#email:}>" >> "$SCRUB/mailmap"
+               echo "${line#email:}==>$private_email" >> "$w" ;;
+      remove:*) echo "${line#remove:}" >> "$SCRUB/paths" ;;
+      *"==>"*) printf '%s\n' "$line" >> "$w" ;;
+      *) die "can't read this line in $WORDS: $line" ;;
+    esac
+  done < "$WORDS"
+  local extra=(--mailmap "$SCRUB/mailmap" --replace-text "$w" --replace-message "$w")
+
+  echo "This rewrites history on GitHub, so each repo is previewed and asks first."
+  while IFS=$'\t' read -r repo vis fork arch _ <&3; do
+    if [ -n "$only" ] && [ "$repo" != "$DOOP_ME/$only" ]; then continue; fi
+    if [ "$fork" = true ] || [ "$arch" = true ]; then echo "- $repo: skipped (fork or archived)"; continue; fi
+    n=$((n+1)); old="$SCRUB/old$n"; new="$SCRUB/new$n"
+    if ! gh repo clone "$repo" "$old" -- --quiet --mirror </dev/null >/dev/null 2>&1; then echo "- $repo: COULD NOT DOWNLOAD, not checked"; continue; fi
+    if [ -z "$(git -C "$old" for-each-ref refs/heads)" ]; then echo "- $repo: empty"; continue; fi
+    url=$(git -C "$old" remote get-url origin)
+    base=$(git -C "$old" symbolic-ref --short HEAD)
+    git clone -q --mirror "$old" "$new" 2>/dev/null
+    if ! (cd "$new" && git-filter-repo --force --quiet "${extra[@]}" &&
+      { [ ! -s "$SCRUB/paths" ] || git-filter-repo --force --quiet --invert-paths --paths-from-file "$SCRUB/paths"; }) >"$SCRUB/log" 2>&1; then
+      echo "- $repo: FAILED, nothing changed"; sed 's/^/    /' "$SCRUB/log" | head -n 5; continue
+    fi
+    fingerprint "$old" > "$SCRUB/a"; fingerprint "$new" > "$SCRUB/b"
+    if cmp -s "$SCRUB/a" "$SCRUB/b"; then echo "- $repo: clean"; rm -rf "${old:?}" "${new:?}"; continue; fi
+
+    echo; echo "=== $repo ($vis) needs cleaning ==="
+    git -C "$new" fetch -q "$old" "refs/heads/$base:refs/doop/old" 2>/dev/null
+    if git -C "$new" rev-parse -q --verify "refs/heads/$base" >/dev/null; then
+      git -C "$new" diff -U0 refs/doop/old "refs/heads/$base" | grep -aE '^(\+\+\+|Binary|deleted|[-+])' | grep -avE '^--- ' | cut -c1-170 > "$SCRUB/diff"
+      if [ -s "$SCRUB/diff" ]; then echo "Changes to the current files:"; head -n 40 "$SCRUB/diff" | sed 's/^/  /'
+        [ "$(wc -l < "$SCRUB/diff")" -le 40 ] || echo "  ... and more"
+      else echo "Current files stay the same. Only older versions, commit messages or author emails change."; fi
+    fi
+    git -C "$new" update-ref -d refs/doop/old 2>/dev/null
+    left=$(git -C "$new" grep -hoIE '\b(10\.[0-9]{1,3}|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]{1,3}\.[0-9]{1,3}\b' "refs/heads/$base" 2>/dev/null | sed 's/^[^:]*://' | sort -u | head -n 10 | tr '\n' ' ')
+    [ -z "$left" ] || echo "Left alone, check these yourself: home or work network addresses: $left"
+    if yes_to "Rewrite $repo on GitHub?"; then
+      if ! git -C "$old" bundle create "$backup/$(basename "$repo")-$(date +%Y%m%d-%H%M%S).bundle" --all >/dev/null 2>&1; then
+        echo "  FAILED to save a backup, so nothing was changed."; continue; fi
+      if git -C "$new" -c credential.helper='!gh auth git-credential' push --quiet --force "$url" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' </dev/null
+      then echo "  cleaned"; else echo "  FAILED, at least partly. See the message above."; fi
+    fi
+    rm -rf "${old:?}" "${new:?}"
+  done 3<<< "$LIST"
+  echo
+  echo "Backups, which still contain the private words, are in $backup"
+  echo "Delete your old local copies of cleaned repos and download them fresh."
+  echo "Pushing from an old copy would put the private words back."
+}
+
 # --- Publish this script to GitHub --------------------------------------------
 publish() {
   local dir="$HOME/Projects/doop" self="$0" mail name
@@ -282,6 +410,8 @@ elif [ "${1:-}" = github ]; then
   case "${2:-}" in
     "") github_check ;;
     fix) github_fix ;;
+    setup) github_setup ;;
+    scrub) github_scrub "${3:-}" ;;
     *) usage; exit 1 ;;
   esac
   exit
