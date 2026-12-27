@@ -54,7 +54,13 @@ github_start() {
 on_off() { gh api "repos/$1" --jq ".security_and_analysis.$2.status // \"unknown\"" 2>/dev/null || echo unknown; }
 alerts() { if gh api "repos/$1/vulnerability-alerts" --silent >/dev/null 2>&1; then echo enabled; else echo disabled; fi; }
 workflow_access() { gh api "repos/$1/actions/permissions/workflow" --jq .default_workflow_permissions 2>/dev/null || echo unknown; }
-yes_to() { local a; printf '%s [y/N] ' "$1"; read -r a; case "$a" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac; }
+yes_to() {
+  local a
+  # Ignore keys pressed while waiting, so a stray Enter can't answer for you.
+  if [ -t 0 ]; then while IFS= read -r -t 1 a; do :; done; fi
+  printf '%s [y/N] ' "$1"; read -r a; 
+  case "$a" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
+}
 
 github_account() {
   local mine
