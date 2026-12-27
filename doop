@@ -7,6 +7,7 @@
 #   doop github fix      fix what can be fixed safely (asks first)
 #   doop github setup    answer a few questions about what is private to you
 #   doop github scrub    erase private words from your repos, history included (asks per repo)
+#   doop update          install newer copies of your tools from ~/Downloads
 #   doop publish         save this script to your own GitHub repo (asks first)
 #   doop help            show this
 #
@@ -340,6 +341,36 @@ github_scrub() {  # [one repo name]
   echo "Pushing from an old copy would put the private words back."
 }
 
+# --- Update the tools in ~/.local/bin -----------------------------------------
+update_tools() {
+  local bin="$HOME/.local/bin" old="$HOME/.local/share/doop/previous" tool mark new f
+  mkdir -p "$bin" "$old"
+  while IFS='|' read -r tool mark; do
+    new=""
+    for f in "$HOME/Downloads/$tool.sh" "$HOME/Downloads/$tool "*.sh "$HOME/Downloads/$tool-"[0-9]*.sh; do
+      [ -f "$f" ] || continue
+      if [ -z "$new" ] || [ "$f" -nt "$new" ]; then new="$f"; fi
+    done
+    if [ -z "$new" ]; then
+      if [ -f "$bin/$tool" ]; then echo "- $tool: no new download, keeping yours"; else echo "- $tool: not installed"; fi
+    elif ! head -n 5 "$new" | grep -qF "$mark"; then echo "- $tool: SKIPPED, $new is not the real $tool script"
+    elif ! bash -n "$new" 2>/dev/null; then echo "- $tool: SKIPPED, the download is damaged"
+    elif [ -f "$bin/$tool" ] && cmp -s "$new" "$bin/$tool"; then echo "- $tool: already up to date"
+    elif [ -f "$bin/$tool" ] && [ ! "$new" -nt "$bin/$tool" ]; then echo "- $tool: yours is newer than the download, keeping yours"
+    else
+      if [ -f "$bin/$tool" ]; then cp -p "$bin/$tool" "$old/$tool" || { echo "- $tool: FAILED to save the old version"; continue; }; fi
+      if mv "$new" "$bin/$tool" && chmod +x "$bin/$tool"; then echo "- $tool: UPDATED"; else echo "- $tool: FAILED"; fi
+    fi
+  done <<'TOOLS'
+doop|Doop:
+toolbox|Shows the custom tools on this Mac
+ghostty-pimp|Pimp my Ghostty
+TOOLS
+  echo
+  echo "The version before each update is kept in $old"
+  echo "To save Doop to GitHub too, run: doop publish"
+}
+
 # --- Publish this script to GitHub --------------------------------------------
 publish() {
   local dir="$HOME/Projects/doop" self="$0" mail name
@@ -421,6 +452,8 @@ elif [ "${1:-}" = github ]; then
     *) usage; exit 1 ;;
   esac
   exit
+elif [ "${1:-}" = update ]; then
+  update_tools; exit
 elif [ "${1:-}" = publish ]; then
   publish; exit
 elif [ "${1:-}" = help ]; then

@@ -13,6 +13,7 @@ Doop: a small Mac admin toolkit.
   doop github fix      fix what can be fixed safely (asks first)
   doop github setup    answer a few questions about what is private to you
   doop github scrub    erase private words from your repos, history included (asks per repo)
+  doop update          install newer copies of your tools from ~/Downloads
   doop publish         save this script to your own GitHub repo (asks first)
   doop help            show this
 
