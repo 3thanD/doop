@@ -1,0 +1,48 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S warning doop toolbox
+
+  mac:
+    name: Run on a real Mac
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check syntax with the Bash that ships with macOS
+        run: |
+          /bin/bash --version | head -n 1
+          /bin/bash -n doop
+          /bin/bash -n toolbox
+      - name: Help lists every command
+        run: |
+          /bin/bash ./doop help | tee help.txt
+          for c in update-brew github setup scrub update publish; do grep -q "$c" help.txt; done
+      - name: Unknown commands are refused
+        run: if /bin/bash ./doop nonsense; then exit 1; fi
+      - name: Toolbox runs
+        run: /bin/bash ./toolbox > toolbox.txt && grep -q "Other command-line tools" toolbox.txt
+      - name: The Mac check runs and masks the user name
+        run: |
+          /bin/bash ./doop
+          report="$HOME/doop-mac-report.txt"
+          for s in "System and built-in protection" "Things that start by themselves" \
+                   "Programs accepting network connections" "Installed apps" "Homebrew"; do
+            grep -q "=== $s" "$report"
+          done
+          if grep -q "/Users/$(id -un)" "$report"; then echo "The user name was not masked"; exit 1; fi
+          if grep -nE "command not found|syntax error|unbound variable|illegal option|invalid option" "$report"; then exit 1; fi
+          head -n 30 "$report"
