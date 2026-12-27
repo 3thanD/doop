@@ -1,5 +1,7 @@
 # Doop and Toolbox
 
+[![Tests](https://github.com/3thanD/doop/actions/workflows/test.yml/badge.svg)](https://github.com/3thanD/doop/actions/workflows/test.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Two small command-line tools for looking after a Mac.
 
 - **Doop** checks a Mac for suspicious startup items and unneeded services, keeps Homebrew current, and audits and locks down your GitHub repos.
@@ -99,8 +101,12 @@ rm -rf ~/.config/doop ~/.local/share/doop
 
 You can also delete the `doop-*-report.txt` files in your home folder, and `~/doop-backups` if you used `scrub`.
 
-## Problems and ideas
+## Feedback and contributing
 
-Please [open an issue](https://github.com/3thanD/doop/issues). Leave out private details, and don't attach a whole report.
+Tell me what broke, what confused you, or what you'd like it to do: [open an issue](https://github.com/3thanD/doop/issues/new/choose). Leave out private details, and don't attach a whole report.
 
-These tools are young, so read what they show you before saying yes. [MIT licensed](LICENSE), with no warranty.
+Want to change something yourself? Fork it, make a branch, and send a pull request. [CONTRIBUTING.md](CONTRIBUTING.md) walks through each step, and it's written for people who haven't done it before. See [CHANGELOG.md](CHANGELOG.md) for what's new.
+
+## About
+
+Designed and maintained by [Ethan Davis](https://bonappel.com), and built with AI assistance. These tools are young, so read what they show you before saying yes. [MIT licensed](LICENSE), with no warranty.

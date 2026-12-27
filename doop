@@ -244,8 +244,8 @@ github_setup() {
   ask "What do your work computer names start with? (example: ABC, for ABC-SERVER1)"
   while IFS= read -r x; do
     [ -n "$x" ] || continue; e=$(esc "$x")
-    printf '%s\n' "regex:(?i)(?<![A-Za-z0-9+_])$e[-_][a-z0-9][a-z0-9_-]*==>YOUR_SERVER_NAME" \
-      "regex:(?<![A-Za-z0-9+_])$e[A-Z]*[0-9]+(?![A-Za-z0-9+])==>YOUR_SERVER_NAME" \
+    printf '%s\n' "regex:(?i)(?<![A-Za-z0-9+_])${e}[-_][a-z0-9][a-z0-9_-]*==>YOUR_SERVER_NAME" \
+      "regex:(?<![A-Za-z0-9+_])${e}[A-Z]*[0-9]+(?![A-Za-z0-9+])==>YOUR_SERVER_NAME" \
       "regex:(?<![A-Za-z0-9+_])$e(?![A-Za-z0-9+_])==>YOUR_ORG"
   done < <(each "$REPLY") >> "$tmp"
   ask "Employer or client names to hide?"
@@ -352,7 +352,7 @@ update_tools() {
   while IFS='|' read -r tool mark <&3; do
     if ! curl -fsSL --proto '=https' "$SOURCE/$tool" -o "$tmp/$tool" 2>/dev/null; then
       echo "- $tool: could not download, keeping yours"; continue; fi
-    if ! head -n 5 "$tmp/$tool" | grep -qF "$mark" || ! bash -n "$tmp/$tool" 2>/dev/null; then
+    if ! grep -qF "$mark" <<< "$(head -n 5 "$tmp/$tool")" || ! bash -n "$tmp/$tool" 2>/dev/null; then
       echo "- $tool: the download looks damaged, keeping yours"; continue; fi
     if [ -f "$bin/$tool" ] && cmp -s "$tmp/$tool" "$bin/$tool"; then echo "- $tool: up to date"; continue; fi
     if [ -f "$bin/$tool" ]; then
@@ -430,7 +430,7 @@ if [ "${1:-}" = "update-brew" ]; then
     outside=$(third_party "$kind" | sed 's|.*/||')
     while read -r name; do
       [ -n "$name" ] || continue
-      if printf '%s\n' "$outside" | grep -qxF "${name##*/}"; then SKIP+=("$name")
+      if grep -qxF "${name##*/}" <<< "$outside"; then SKIP+=("$name")
       elif [ "$kind" = --formula ]; then F+=("$name")
       else C+=("$name"); fi
     done < <("$BREW" outdated "$kind" --quiet 2>/dev/null)
@@ -484,7 +484,7 @@ signer() {  # who signed this program or app?
   out=$(codesign -dv --verbose=2 "$1" 2>&1)
   who=$(printf '%s\n' "$out" | sed -n 's/^Authority=//p' | head -n 1)
   if [ -n "$who" ]; then echo "$who"
-  elif printf '%s\n' "$out" | grep -q 'Signature=adhoc'; then echo "ad hoc (no identity)"
+  elif grep -q 'Signature=adhoc' <<< "$out"; then echo "ad hoc (no identity)"
   elif [ -f "$1" ] && [ "$(head -c 2 "$1" 2>/dev/null)" = '#!' ]; then echo "a script, so it can't be signed"
   else echo "NOT SIGNED"; fi
 }
@@ -498,12 +498,12 @@ startup_item() {  # describe one launchd file and flag anything odd
   [ -n "$prog" ] || prog=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$p" 2>/dev/null)
   case "$prog" in /*|"") ;; *) prog=$(command -v "$prog" || echo "$prog") ;; esac
   sig=$(signer "$prog")
-  if printf '%s\n' "$LOADED" | grep -qxF "$label"; then state="loaded"; fi
+  if grep -qxF "$label" <<< "$LOADED"; then state="loaded"; fi
   case "$p" in /Library/LaunchDaemons/*) state="system-wide" ;; esac
   case "$label" in com.apple.*) flags="$flags [pretends to be Apple?]" ;; esac
   case "$prog $args" in *"/tmp/"*|*"/Users/Shared/"*) flags="$flags [runs from a shared or temp folder]" ;; esac
   case "$prog $args" in *"/."*) flags="$flags [hidden folder]" ;; esac
-  if printf '%s' "$args" | grep -qE 'curl|wget|base64|osascript|nc -|python.* -c'; then flags="$flags [runs a downloader or inline script]"; fi
+  if grep -qE 'curl|wget|base64|osascript|nc -|python.* -c' <<< "$args"; then flags="$flags [runs a downloader or inline script]"; fi
   case "$sig" in "NOT SIGNED"|"MISSING FILE") flags="$flags [$sig]" ;; esac
   echo "- ${label:-unknown} ($state)${flags:+   <-- CHECK:$flags}"
   echo "    file:   $p"

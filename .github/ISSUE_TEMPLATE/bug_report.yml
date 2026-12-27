@@ -1,0 +1,32 @@
+name: Something isn't working
+description: Tell me what went wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Please don't paste a whole report.** It describes your computer. Remove names, emails, and anything private first."
+  - type: input
+    id: command
+    attributes:
+      label: Which command did you run?
+      placeholder: doop github
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: Apple menu > About This Mac
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Any error message
+      render: text
