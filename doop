@@ -1,21 +1,251 @@
 #!/bin/bash
-# Mac checkup.
+# Doop: a small Mac admin toolkit.
 #
-#   mac-audit                audit only: writes ~/mac-audit-report.txt
-#   mac-audit update-brew    show Homebrew updates from official sources, ask, then install
+#   doop                 check this Mac          -> ~/doop-mac-report.txt
+#   doop update-brew     update Homebrew packages from official sources (asks first)
+#   doop github          check your GitHub repos -> ~/doop-github-report.txt
+#   doop github fix      fix what can be fixed safely (asks first)
+#   doop publish         save this script to your own GitHub repo (asks first)
+#   doop help            show this
 #
-# The audit changes nothing, except refreshing Homebrew's package list so the
-# "outdated" results are right. No sudo. Nothing is sent anywhere: the report
-# stays on this Mac. Your user name and anything that looks like a password or
-# token are masked in it.
+# The checks change nothing, except refreshing Homebrew's package list. No sudo.
+# Reports stay on this Mac, with your user name and anything that looks like a
+# secret masked.
+#
+# "doop github" needs gh (signed in) and git, plus gitleaks to search for
+# passwords and API keys. It downloads temporary copies of your repos and deletes
+# them afterwards. Nothing here ever changes your code or your Git history.
 
-set -u
-REPORT="$HOME/mac-audit-report.txt"
+set -uo pipefail
+REPORT="$HOME/doop-mac-report.txt"
+GH_REPORT="$HOME/doop-github-report.txt"
 BREW=$(command -v brew || ls /opt/homebrew/bin/brew /usr/local/bin/brew 2>/dev/null | head -n 1)
 
 # Names of installed packages that came from a third-party tap.
 third_party() {  # --formula | --cask
   "$BREW" list "$1" --full-name 2>/dev/null | grep '/' | grep -vE '^homebrew/(core|cask)/' || true
+}
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+die() { echo "Error: $*" >&2; exit 1; }
+
+# --- GitHub -------------------------------------------------------------------
+MAX_MB=1000   # skip the secret search in repos bigger than this
+
+github_start() {
+  command -v gh >/dev/null || die "gh is missing. Run: brew install gh"
+  command -v git >/dev/null || die "git is missing."
+  gh auth status >/dev/null 2>&1 || die "not signed in. Run: gh auth login"
+  DOOP_ME=$(gh api user --jq .login) || die "could not reach GitHub."
+  export DOOP_ME
+  LIST=$(gh repo list --limit 1000 --json nameWithOwner,visibility,isFork,isArchived,diskUsage \
+    --jq '.[] | [.nameWithOwner, .visibility, .isFork, .isArchived, .diskUsage] | @tsv') ||
+    die "could not list your repos."
+  [ -n "$LIST" ] || { echo "No repos found."; exit 0; }
+}
+
+on_off() { gh api "repos/$1" --jq ".security_and_analysis.$2.status // \"unknown\"" 2>/dev/null || echo unknown; }
+alerts() { if gh api "repos/$1/vulnerability-alerts" --silent >/dev/null 2>&1; then echo enabled; else echo disabled; fi; }
+workflow_access() { gh api "repos/$1/actions/permissions/workflow" --jq .default_workflow_permissions 2>/dev/null || echo unknown; }
+yes_to() { local a; printf '%s [y/N] ' "$1"; read -r a; case "$a" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac; }
+
+github_account() {
+  local mine
+  echo; echo "=== Your account ($DOOP_ME) ==="
+  mine=$(git config --global user.email || true)
+  case "$mine" in
+    *noreply.github.com) echo "Email on new commits: private" ;;
+    "") echo "Email on new commits: none set on this Mac" ;;
+    *) echo "CHECK: new commits from this Mac will show your real email" ;;
+  esac
+  [ -z "$(gh api user --jq '.email // ""' 2>/dev/null)" ] || echo "CHECK: your profile shows an email address publicly"
+  case "$(gh api user --jq .two_factor_authentication 2>/dev/null)" in
+    true) echo "Two-factor sign-in: on" ;;
+    false) echo "CHECK: two-factor sign-in is OFF" ;;
+    *) echo "Two-factor sign-in: can't tell from here, see github.com/settings/security" ;;
+  esac
+}
+
+github_fix() {
+  local repo vis fork arch ok note private_email
+  github_start
+  private_email=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')
+  echo "Step 1: safe fixes, for your own repos (not forks or archived)"
+  echo "  - use your private GitHub email for new commits from this Mac"
+  echo "  - warn you about dependencies with known security holes"
+  echo "  - let GitHub propose fixes for those as pull requests, which you approve"
+  echo "  - public repos: scan for leaked secrets, and block uploads that contain them"
+  if yes_to "Apply these?"; then
+    case "$private_email" in
+      *+*@users.noreply.github.com) git config --global user.email "$private_email" && echo "  email set: $private_email" ;;
+      *) echo "  FAILED to look up your private email" ;;
+    esac
+    while IFS=$'\t' read -r repo vis fork arch _ <&3; do
+      if [ "$fork" = true ] || [ "$arch" = true ]; then continue; fi
+      ok=yes
+      gh api -X PUT "repos/$repo/vulnerability-alerts" --silent </dev/null 2>/dev/null || ok=no
+      gh api -X PUT "repos/$repo/automated-security-fixes" --silent </dev/null 2>/dev/null || ok=no
+      if [ "$vis" = PUBLIC ]; then
+        echo '{"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}' |
+          gh api -X PATCH "repos/$repo" --input - --silent 2>/dev/null || ok=no
+      fi
+      if [ "$ok" = yes ]; then echo "  protected: $repo"; else echo "  FAILED, at least partly: $repo"; fi
+    done 3<<< "$LIST"
+  fi
+
+  echo; echo "Step 2: GitHub Actions"
+  echo "Read-only is safer, but a build that publishes releases can stop working"
+  echo "unless its workflow file asks for write access. You can switch it back."
+  while IFS=$'\t' read -r repo vis fork arch _ <&3; do
+    if [ "$fork" = true ] || [ "$arch" = true ]; then continue; fi
+    [ "$(workflow_access "$repo")" = write ] || continue
+    if yes_to "Make Actions read-only in $repo?"; then
+      if gh api -X PUT "repos/$repo/actions/permissions/workflow" -f default_workflow_permissions=read --silent </dev/null
+      then echo "  done"; else echo "  FAILED"; fi
+    fi
+  done 3<<< "$LIST"
+
+  echo; echo "Step 3: your public repos"
+  echo "Making one private removes its stars and watchers, and can take down a"
+  echo "website it hosts. Press Enter to keep it public."
+  while IFS=$'\t' read -r repo vis fork arch _ <&3; do
+    if [ "$vis" != PUBLIC ] || [ "$fork" = true ] || [ "$arch" = true ]; then continue; fi
+    note=""
+    if [ -f "$GH_REPORT" ] && awk -v r="=== $repo (" 'index($0,"=== ")==1{on=(index($0,r)==1)} on' "$GH_REPORT" |
+      grep '^CHECK: possible passwords' >/dev/null; then note=" (last check found possible secrets)"; fi
+    if yes_to "Make $repo private?$note"; then
+      if gh repo edit "$repo" --visibility private --accept-visibility-change-consequences </dev/null
+      then echo "  now private"; else echo "  FAILED"; fi
+    fi
+  done 3<<< "$LIST"
+
+  echo; echo "Only you can do these:"
+  echo "  - Replace any leaked password or key at the service it belongs to."
+  echo "  - Turn on both email privacy settings: github.com/settings/emails"
+  echo "  - Turn on two-factor sign-in:          github.com/settings/security"
+}
+
+github_check() {
+github_start
+LEAKS=1
+if ! command -v gitleaks >/dev/null; then
+  LEAKS=0
+  echo "Note: gitleaks isn't installed, so passwords and API keys won't be checked."
+  echo "      To include them, press Ctrl+C, run: brew install gitleaks   and start again."
+fi
+WORK=$(mktemp -d) || die "could not make a temporary folder."
+trap 'rm -rf "${WORK:?}"' EXIT
+umask 077
+export GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0
+total=$(printf '%s\n' "$LIST" | wc -l | tr -d ' ')
+echo "Checking $total repos. This can take a while."
+
+n=0; bad=""
+while IFS=$'\t' read -r repo vis fork arch kb <&3; do
+  n=$((n+1)); echo "  [$n/$total] $repo" >&2
+  tags="$vis"; [ "$fork" = true ] && tags="$tags, fork"; [ "$arch" = true ] && tags="$tags, archived"
+  echo; echo "=== $repo ($tags, $((kb/1024)) MB) ==="
+  if [ "$fork" = true ]; then echo "Fork of someone else's project: history not checked."; continue; fi
+
+  secrets=no
+  [ "$LEAKS" = 1 ] && [ "$((kb/1024))" -le "$MAX_MB" ] && secrets=yes
+  dir="$WORK/repo$n"
+  if [ "$secrets" = yes ]; then gh repo clone "$repo" "$dir" -- --quiet --bare </dev/null >/dev/null 2>&1
+  else gh repo clone "$repo" "$dir" -- --quiet --bare --filter=blob:none </dev/null >/dev/null 2>&1; fi
+  if [ ! -d "$dir" ]; then echo "CHECK: could not download it, so it was NOT checked."; bad="$bad $repo"; continue; fi
+  if ! git -C "$dir" rev-parse --verify -q HEAD >/dev/null && [ -z "$(git -C "$dir" for-each-ref)" ]; then
+    echo "Empty repo."; rm -rf "${dir:?}"; continue
+  fi
+
+  emails=$(git -C "$dir" log --all --format='%ae%n%ce' | sort | uniq -c | sort -rn |
+    grep -vE 'noreply|\[bot\]' || true)
+  if [ -n "$emails" ]; then echo "CHECK: real email addresses in commits (count, address):"; echo "$emails"
+  else echo "Emails: only private noreply addresses."; fi
+
+  files=$(git -C "$dir" log --all --format= --name-only | sort -u |
+    grep -iE '(^|/)(\.env(\..*)?|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?|secrets?\.(json|ya?ml|txt)|.*\.(pem|p12|pfx|key|keystore|jks|kdbx|ovpn))$' |
+    grep -viE '\.(example|sample|template)$' || true)
+  if [ -n "$files" ]; then echo "CHECK: sensitive-looking files, now or in the past:"; echo "$files" | head -n 25 | sed 's/^/  /'; fi
+
+  if [ "$secrets" = yes ]; then
+    out="$WORK/leaks$n.csv"
+    if gitleaks git "$dir" --no-banner --redact --exit-code 0 --report-format csv --report-path "$out" </dev/null >/dev/null 2>&1; then
+      found=$(awk -F, 'NR>1 && length($2)==40 {print "  " $1 " in " $3 " (commit " substr($2,1,8) ")"}' "$out" 2>/dev/null | sort -u)
+      if [ -n "$found" ]; then
+        echo "CHECK: possible passwords or keys ($(echo "$found" | wc -l | tr -d ' ')):"; echo "$found" | head -n 25
+      else echo "Passwords and keys: none found."; fi
+    else echo "CHECK: the secret search failed, so passwords and keys were NOT checked."; fi
+  else echo "Passwords and keys: NOT checked."; fi
+
+  echo "Dependency alerts: $(alerts "$repo")"
+  if [ "$(workflow_access "$repo")" = write ]; then
+    echo "CHECK: GitHub Actions can change this repo by default. Read-only is safer."
+  fi
+  who=$(gh api "repos/$repo/collaborators" --jq '.[] | select(.login != (env.DOOP_ME)) | "  " + .login + " (" + .role_name + ")"' 2>/dev/null)
+  if [ -n "$who" ]; then echo "CHECK: other people with access:"; echo "$who"; fi
+  keys=$(gh api "repos/$repo/keys" --jq '.[] | "  " + .title + ", added " + .created_at[0:10] + (if .read_only then "" else ", CAN WRITE" end)' 2>/dev/null)
+  if [ -n "$keys" ]; then echo "CHECK: deploy keys (machines with access):"; echo "$keys"; fi
+  hooks=$(gh api "repos/$repo/hooks" --jq '.[] | "  " + (.config.url // "unknown" | split("?")[0])' 2>/dev/null)
+  if [ -n "$hooks" ]; then echo "CHECK: webhooks (services told about changes):"; echo "$hooks"; fi
+  if [ "$vis" = PUBLIC ]; then
+    echo "Secret scanning: $(on_off "$repo" secret_scanning), push blocking: $(on_off "$repo" secret_scanning_push_protection)"
+  fi
+  rm -rf "${dir:?}"
+done 3<<< "$LIST" > "$WORK/body"
+
+{
+  echo "GitHub audit, $(date '+%Y-%m-%d %H:%M')"
+  github_account
+  echo "$total repos, $(printf '%s\n' "$LIST" | awk -F'\t' '$2=="PUBLIC"' | wc -l | tr -d ' ') public"
+  cat "$WORK/body"
+} > "$GH_REPORT"
+echo
+echo "$(grep -c '^CHECK:' "$GH_REPORT") thing(s) marked CHECK."
+[ -z "$bad" ] || echo "Could not check:$bad"
+echo "Report: $GH_REPORT"
+open -R "$GH_REPORT" 2>/dev/null || true
+}
+
+# --- Publish this script to GitHub --------------------------------------------
+publish() {
+  local dir="$HOME/Projects/doop" self="$0" mail name
+  github_start
+  mail=$(git config --global user.email || true)
+  case "$mail" in *noreply.github.com) ;; *) mail=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"') ;; esac
+  name=$(git config --global user.name || true)
+  if [ ! -d "$dir/.git" ]; then
+    mkdir -p "$HOME/Projects"
+    if gh repo view "$DOOP_ME/doop" >/dev/null 2>&1; then
+      gh repo clone "$DOOP_ME/doop" "$dir" </dev/null || die "could not download your doop repo."
+    else
+      git init -q "$dir" && git -C "$dir" symbolic-ref HEAD refs/heads/main || die "could not create $dir."
+    fi
+  fi
+  cp "$self" "$dir/doop" && chmod +x "$dir/doop" || die "could not copy the script."
+  grep -qxF '*-report*.txt' "$dir/.gitignore" 2>/dev/null || echo '*-report*.txt' >> "$dir/.gitignore"
+  # Write the README only if there is none, or it is still one of ours.
+  if [ ! -f "$dir/README.md" ] || grep -qE '^A read-only Mac checkup|made by doop publish' "$dir/README.md"; then
+    {
+      echo '# Doop'; echo; echo '<!-- made by doop publish; delete this line to keep your own edits -->'; echo
+      echo 'A small Mac admin toolkit: check a Mac for suspicious startup items and unneeded services, keep Homebrew current, and audit and lock down GitHub repos.'
+      echo; echo '```'; usage; echo '```'; echo
+      echo 'Needs macOS. The GitHub tools also need `gh`, `git` and `gitleaks`. It is not a virus scanner.'
+    } > "$dir/README.md"
+  fi
+  # Only these three files are ever added, so reports can't slip in.
+  git -C "$dir" add doop README.md .gitignore || die "git add failed."
+  if git -C "$dir" diff --cached --quiet 2>/dev/null; then echo "No changes to save."
+  else
+    echo "Changes to save, as $mail:"; git -C "$dir" status --short -uno
+    yes_to "Commit and push these to GitHub?" || { echo "Nothing was pushed."; return 0; }
+    git -C "$dir" -c user.email="$mail" -c user.name="${name:-$DOOP_ME}" commit -q -m "Update Doop" -- doop README.md .gitignore || die "commit failed."
+  fi
+  if git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    git -C "$dir" -c credential.helper='!gh auth git-credential' push -u origin HEAD || die "push failed. Your changes are safe in $dir."
+  else
+    gh repo create doop --private --source="$dir" --push </dev/null || die "could not create the repo. Your changes are safe in $dir."
+  fi
+  echo "Done: https://github.com/$DOOP_ME/doop"
 }
 
 # --- Homebrew updates ---------------------------------------------------------
@@ -48,8 +278,19 @@ if [ "${1:-}" = "update-brew" ]; then
   if [ "${#C[@]}" -gt 0 ]; then "$BREW" upgrade --cask "${C[@]}" || status=1; fi
   if [ "$status" = 0 ]; then echo "Done."; else echo "Some updates failed. See the messages above."; fi
   exit "$status"
+elif [ "${1:-}" = github ]; then
+  case "${2:-}" in
+    "") github_check ;;
+    fix) github_fix ;;
+    *) usage; exit 1 ;;
+  esac
+  exit
+elif [ "${1:-}" = publish ]; then
+  publish; exit
+elif [ "${1:-}" = help ]; then
+  usage; exit 0
 elif [ -n "${1:-}" ]; then
-  echo "Usage: mac-audit [update-brew]"; exit 1
+  usage; exit 1
 fi
 
 # --- Audit helpers ------------------------------------------------------------
@@ -68,15 +309,18 @@ signer() {  # who signed this program or app?
   who=$(printf '%s\n' "$out" | sed -n 's/^Authority=//p' | head -n 1)
   if [ -n "$who" ]; then echo "$who"
   elif printf '%s\n' "$out" | grep -q 'Signature=adhoc'; then echo "ad hoc (no identity)"
+  elif [ -f "$1" ] && [ "$(head -c 2 "$1" 2>/dev/null)" = '#!' ]; then echo "a script, so it can't be signed"
   else echo "NOT SIGNED"; fi
 }
 
 startup_item() {  # describe one launchd file and flag anything odd
   local p="$1" label prog args sig flags="" state="not loaded"
+  if [ ! -s "$p" ]; then echo "- $p is an empty file, so it does nothing"; return; fi
   label=$(/usr/libexec/PlistBuddy -c 'Print :Label' "$p" 2>/dev/null)
   args=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$p" 2>/dev/null | sed '1d;$d;s/^ *//' | tr '\n' ' ')
   prog=$(/usr/libexec/PlistBuddy -c 'Print :Program' "$p" 2>/dev/null)
   [ -n "$prog" ] || prog=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$p" 2>/dev/null)
+  case "$prog" in /*|"") ;; *) prog=$(command -v "$prog" || echo "$prog") ;; esac
   sig=$(signer "$prog")
   if printf '%s\n' "$LOADED" | grep -qxF "$label"; then state="loaded"; fi
   case "$p" in /Library/LaunchDaemons/*) state="system-wide" ;; esac
@@ -147,15 +391,18 @@ audit() {
   done
 
   title "Installed apps and who signed them"
+  steam=0
   for a in /Applications/*.app /Applications/*/*.app "$HOME/Applications"/*.app; do
     [ -e "$a" ] || continue
+    if grep -rqs 'steam://' "$a/Contents"; then steam=$((steam+1)); continue; fi
     s=$(signer "$a"); note=""
     case "$s" in
-      "Developer ID"*|"Apple Mac OS Application Signing"|"Software Signing"|"Apple Distribution"*) ;;
+      "Developer ID"*|"Apple Mac OS Application Signing"|"Software Signing"|"macOS Software Signing"|"Apple Distribution"*) ;;
       *) note="   <-- CHECK: Gatekeeper says $(spctl -a "$a" 2>&1 | sed 's/^.*: //' | head -n 1)" ;;
     esac
     echo "- $a | $s$note"
   done
+  [ "$steam" = 0 ] || echo "(plus $steam Steam game shortcuts)"
 
   title "Homebrew"
   if [ -z "$BREW" ]; then echo "Not installed."; else
