@@ -7,8 +7,8 @@
 #   doop github fix      fix what can be fixed safely (asks first)
 #   doop github setup    answer a few questions about what is private to you
 #   doop github scrub    erase private words from your repos, history included (asks per repo)
-#   doop update          install newer copies of your tools from ~/Downloads
-#   doop publish         save this script to your own GitHub repo (asks first)
+#   doop update          get the latest Doop and Toolbox from GitHub (asks first)
+#   doop publish         keep your own copy of Doop in your GitHub (asks first)
 #   doop help            show this
 #
 # The checks change nothing, except refreshing Homebrew's package list. No sudo.
@@ -341,34 +341,37 @@ github_scrub() {  # [one repo name]
   echo "Pushing from an old copy would put the private words back."
 }
 
-# --- Update the tools in ~/.local/bin -----------------------------------------
+# --- Update from GitHub --------------------------------------------------------
+SOURCE="https://raw.githubusercontent.com/3thanD/doop/main"
+
 update_tools() {
-  local bin="$HOME/.local/bin" old="$HOME/.local/share/doop/previous" tool mark new f
-  mkdir -p "$bin" "$old"
-  while IFS='|' read -r tool mark; do
-    new=""
-    for f in "$HOME/Downloads/$tool.sh" "$HOME/Downloads/$tool "*.sh "$HOME/Downloads/$tool-"[0-9]*.sh; do
-      [ -f "$f" ] || continue
-      if [ -z "$new" ] || [ "$f" -nt "$new" ]; then new="$f"; fi
-    done
-    if [ -z "$new" ]; then
-      if [ -f "$bin/$tool" ]; then echo "- $tool: no new download, keeping yours"; else echo "- $tool: not installed"; fi
-    elif ! head -n 5 "$new" | grep -qF "$mark"; then echo "- $tool: SKIPPED, $new is not the real $tool script"
-    elif ! bash -n "$new" 2>/dev/null; then echo "- $tool: SKIPPED, the download is damaged"
-    elif [ -f "$bin/$tool" ] && cmp -s "$new" "$bin/$tool"; then echo "- $tool: already up to date"
-    elif [ -f "$bin/$tool" ] && [ ! "$new" -nt "$bin/$tool" ]; then echo "- $tool: yours is newer than the download, keeping yours"
+  local bin old="$HOME/.local/share/doop/previous" tool mark tmp lines
+  bin=$(cd "$(dirname "$0")" && pwd) || die "could not find where Doop is installed."
+  mkdir -p "$old"
+  tmp=$(mktemp -d) || die "could not make a temporary folder."
+  while IFS='|' read -r tool mark <&3; do
+    if ! curl -fsSL --proto '=https' "$SOURCE/$tool" -o "$tmp/$tool" 2>/dev/null; then
+      echo "- $tool: could not download, keeping yours"; continue; fi
+    if ! head -n 5 "$tmp/$tool" | grep -qF "$mark" || ! bash -n "$tmp/$tool" 2>/dev/null; then
+      echo "- $tool: the download looks damaged, keeping yours"; continue; fi
+    if [ -f "$bin/$tool" ] && cmp -s "$tmp/$tool" "$bin/$tool"; then echo "- $tool: up to date"; continue; fi
+    if [ -f "$bin/$tool" ]; then
+      lines=$(diff "$bin/$tool" "$tmp/$tool" | grep -c '^[<>]')
+      echo "- $tool: an update is available ($lines lines differ)"
+      echo "  See what changed: https://github.com/3thanD/doop/commits/main/$tool"
+      yes_to "  Install it?" || continue
+      cp -p "$bin/$tool" "$old/$tool" || { echo "  FAILED to save the old version, so nothing changed."; continue; }
     else
-      if [ -f "$bin/$tool" ]; then cp -p "$bin/$tool" "$old/$tool" || { echo "- $tool: FAILED to save the old version"; continue; }; fi
-      if mv "$new" "$bin/$tool" && chmod +x "$bin/$tool"; then echo "- $tool: UPDATED"; else echo "- $tool: FAILED"; fi
+      yes_to "- $tool: not installed yet. Install it?" || continue
     fi
-  done <<'TOOLS'
+    chmod +x "$tmp/$tool"
+    if mv "$tmp/$tool" "$bin/$tool"; then echo "  done"; else echo "  FAILED"; fi
+  done 3<<'TOOLS'
 doop|Doop:
-toolbox|Shows the custom tools on this Mac
-ghostty-pimp|Pimp my Ghostty
+toolbox|Toolbox:
 TOOLS
   echo
-  echo "The version before each update is kept in $old"
-  echo "To save Doop to GitHub too, run: doop publish"
+  echo "Earlier versions are kept in $old"
 }
 
 # --- Publish this script to GitHub --------------------------------------------
@@ -385,6 +388,10 @@ publish() {
     else
       git init -q "$dir" && git -C "$dir" symbolic-ref HEAD refs/heads/main || die "could not create $dir."
     fi
+  fi
+  if git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    git -C "$dir" -c credential.helper='!gh auth git-credential' pull -q --ff-only origin main ||
+      die "$dir and GitHub have different changes. Sort that out first, then try again."
   fi
   cp "$self" "$dir/doop" && chmod +x "$dir/doop" || die "could not copy the script."
   grep -qxF '*-report*.txt' "$dir/.gitignore" 2>/dev/null || echo '*-report*.txt' >> "$dir/.gitignore"
